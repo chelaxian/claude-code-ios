@@ -13,7 +13,7 @@ case "$CPU_ARCH" in
     *) echo "usage: $0 path/to/base.deb [arm64|arm64e]" >&2; exit 64 ;;
 esac
 VER=2.1.112
-PKG_VER="2.1.112-8"
+PKG_VER="2.1.112-9"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 OUT="$HERE/build-$CPU_ARCH"; STG="$OUT/stage"
 APP="$STG/var/jb/usr/local/lib/claude-code"
@@ -39,7 +39,7 @@ cp "$HERE/bin/claude" "$HERE/bin/claude-auth" "$STG/var/jb/usr/local/bin/"
 chmod 0755 "$STG/var/jb/usr/local/bin/claude" "$STG/var/jb/usr/local/bin/claude-auth"
 
 # 5. launcher: replace CyPwn's broken newterm3:// launcher with the narrow,
-# documented ighostty://claude handoff. Built separately by build-launcher.sh
+# iGhostVT session start. Built separately by build-launcher.sh
 # (needs the iPhoneOS SDK).
 LAUNCHER="$HERE/build-launcher/ClaudeCode-$CPU_ARCH"
 if [ ! -f "$LAUNCHER" ]; then
@@ -55,24 +55,16 @@ cp "$HERE/lib/launcher-entitlements.xml" "$APPDIR/entitlements.xml"
 # bundle does not ship two contradictory sources.
 rm -f "$APPDIR/launcher.c"
 
-# 6. control + postinst + fixed iGhostty shell. The two packages retain the
+# 6. control + postinst. The two packages retain the
 # same Package id so the APT site can group them into one card; only their
 # architecture and user-facing environment note differ.
 sed \
     -e "s/^Architecture: .*/Architecture: $DEB_ARCH/" \
-    -e "s/^Description: .*/Description: Claude Code CLI for $FLAVOR. Tapping the home-screen app opens Claude Code in iGhostty through iGhostty's fixed ighostty:\/\/claude handoff, which accepts no arbitrary command or arguments. Based on the last JS release (2.1.112), bundled iOS Node with V8 JIT off, and iOS-patched ripgrep./" \
+    -e "s/^Description: .*/Description: Claude Code CLI for $FLAVOR. Tapping the home-screen app starts Claude Code in a new iGhostVT session; no URL can make it run anything else. Based on the last JS release (2.1.112), bundled iOS Node with V8 JIT off, and iOS-patched ripgrep./" \
     "$HERE/pkg/control" > "$STG/DEBIAN/control"
 cp "$HERE/pkg/postinst" "$STG/DEBIAN/postinst"
 chmod 0755 "$STG/DEBIAN/postinst"
-LIBEXEC="$STG/var/jb/usr/local/lib/claude-code"
-IGHOSTTY_SHELL="$HERE/build-launcher/ighostty-shell-$CPU_ARCH"
-if [ ! -f "$IGHOSTTY_SHELL" ]; then
-    echo "error: $IGHOSTTY_SHELL missing — run ./build-launcher.sh $CPU_ARCH first" >&2
-    exit 1
-fi
-mkdir -p "$LIBEXEC"
-cp "$IGHOSTTY_SHELL" "$LIBEXEC/ighostty-shell"
-chmod 0755 "$LIBEXEC/ighostty-shell"
+rm -f "$STG/var/jb/usr/local/lib/claude-code/ighostty-shell"
 rm -f "$STG/var/jb/usr/local/libexec/claude-code/setup-ssh-launch.sh"
 
 # 7. build

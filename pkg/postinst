@@ -25,23 +25,6 @@ if ! grep -q "/var/jb/usr/local/bin" "$ZSHRC" 2>/dev/null; then
     echo 'export PATH="/var/jb/usr/local/bin:$PATH"' >> "$ZSHRC"
 fi
 
-# iGhostty invokes this package-owned, fixed Mach-O shell adapter with `-il`
-# when its documented ighostty://claude URL handoff is opened. The adapter
-# discards those flags and starts only Claude. It is not a command bridge.
-IGHOSTTY_SHELL="$CC/ighostty-shell"
-if [ -f "$IGHOSTTY_SHELL" ]; then
-    ldid -S "$IGHOSTTY_SHELL"
-    chown root:wheel "$IGHOSTTY_SHELL" 2>/dev/null || true
-    chmod 755 "$IGHOSTTY_SHELL"
-
-    # RootHide and other trustcache-enforcing jailbreaks can reject a newly
-    # signed helper even when the main app is trusted. Register its cdhash too.
-    if command -v jbctl >/dev/null 2>&1; then
-        CDHASH=$(ldid -h "$IGHOSTTY_SHELL" 2>/dev/null | sed -n 's/^CDHash=//p' | head -1)
-        [ -n "$CDHASH" ] && jbctl trustcache add "$CDHASH" >/dev/null 2>&1 || true
-    fi
-fi
-
 # home-screen app icon
 APP=/var/jb/Applications/ClaudeCode.app
 if [ -f "$APP/ClaudeCode" ]; then
@@ -65,6 +48,6 @@ echo "Claude Code (2.1.112) installed."
 echo "  claude-auth   # sign in"
 echo "  claude        # run"
 echo ""
-echo "Tapping the home-screen icon opens Claude Code in iGhostty."
-echo "iGhostty 0.2.6 or later is required."
+echo "Tapping the home-screen icon opens Claude Code in iGhostVT."
+echo "iGhostVT 1.7 or later is required."
 exit 0

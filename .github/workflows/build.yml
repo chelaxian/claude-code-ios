@@ -69,24 +69,15 @@ jobs:
           test -f "$BIN"
           echo "--- launcher architecture ---"
           lipo -info "$BIN" | grep -w '${{ matrix.cpu_arch }}'
-          echo "--- strings: expect one fixed iGhostty URL handoff, no prelaunch ---"
-          strings "$BIN" | grep -E 'ighostty://claude|uiopen' || {
-            echo "launcher does not contain the expected strings"; exit 1; }
-          if strings "$BIN" | grep -qE 'newterm3://|ssh://claude|ws\.hbang\.Terminal|wiki\.qaq\.iGhostty'; then
-            echo "launcher contains a stale terminal integration or iGhostty prelaunch"; exit 1
+          echo "--- strings: expect the fixed iGhostVT session start ---"
+          for t in ighostvt-cli 'ighostvt://session/%lld' /usr/local/bin/claude; do
+            strings "$BIN" | grep -Fq "$t" || { echo "launcher lacks $t"; exit 1; }
+          done
+          if strings "$BIN" | grep -qE 'newterm3://|ssh://claude|ws\.hbang\.Terminal|ighostty://'; then
+            echo "launcher contains a stale terminal integration"; exit 1
           fi
           ldid -h "$BIN"
-          SHELL=verify/var/jb/usr/local/lib/claude-code/ighostty-shell
-          test -x "$SHELL"
-          lipo -info "$SHELL" | grep -w '${{ matrix.cpu_arch }}'
-          ldid -h "$SHELL"
-          strings "$SHELL" | grep -Fq '/usr/local/lib/claude-code/ighostty-shell'
-          strings "$SHELL" | grep -Fq '/usr/bin/zsh'
-          strings "$SHELL" | grep -Fq '/usr/local/bin/claude'
-          if strings "$SHELL" | grep -Fq '/var/jb/usr/bin/zsh'; then
-            echo "adapter hardcodes a rootless zsh path"; exit 1
-          fi
-          test "$(dpkg-deb -f "$DEB" Depends)" = 'firmware (>= 15.0), zsh, ldid, wiki.qaq.ighostty (>= 0.2.6)'
+          test "$(dpkg-deb -f "$DEB" Depends)" = 'firmware (>= 15.0), zsh, ldid, wiki.qaq.ighostvt (>= 1.7.0)'
 
       - uses: actions/upload-artifact@v4
         with:
@@ -116,5 +107,5 @@ jobs:
           gh release create "v${VER}" artifacts/*.deb \
             --repo "$GITHUB_REPOSITORY" \
             --title "v${VER} — Dopamine and RootHide" \
-            --notes "Claude Code iOS launcher opens iGhostty through the fixed \`ighostty://claude\` handoff, with no arbitrary command or arguments. Includes \`iphoneos-arm64\` for Dopamine rootless and \`iphoneos-arm64e\` for RootHide." \
+            --notes "Claude Code iOS launcher starts Claude Code in a new iGhostVT session. Includes \`iphoneos-arm64\` for Dopamine rootless and \`iphoneos-arm64e\` for RootHide." \
             || gh release upload "v${VER}" artifacts/*.deb --repo "$GITHUB_REPOSITORY" --clobber

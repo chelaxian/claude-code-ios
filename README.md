@@ -11,12 +11,12 @@ disabled. `2.1.113` and later are native-only and do not run on iOS.
 
 It repacks CyPwn’s original "Claude Code" tweak, updates Claude Code, patches
 ripgrep/Grep for iOS, restores colours, and opens the home-screen app in
-[iGhostty](https://github.com/OwnGoalStudio/iGhostty).
+[iGhostVT](https://github.com/owngoal-dev/iGhostVT).
 
 ## Install
 
 Install the matching architecture package through Sileo or Zebra. It replaces
-`xyz.cypwn.claude-code` and requires `wiki.qaq.ighostty` version 0.2.6 or later.
+`xyz.cypwn.claude-code` and requires `wiki.qaq.ighostvt` version 1.7.0 or later (with `com.icli.icli`).
 Both packages are available from [ios.ratu.sh](https://ios.ratu.sh/).
 
 ```sh
@@ -24,10 +24,10 @@ claude-auth   # API key or Max/Pro OAuth
 claude
 ```
 
-Tapping the Claude Code icon opens the fixed `ighostty://claude` handoff. This
-is intentionally not a command URL: it passes neither a command nor arguments.
-The trusted iGhostty app creates or focuses one Claude terminal tab. The
-package-owned signed adapter discards terminal flags and always runs Claude Code.
+Tapping the Claude Code icon runs one fixed command, the package's `claude`
+wrapper, in a new iGhostVT session (`ighostvt-cli new`) and opens that session
+with `ighostvt://session/<id>`. No URL can make the app run anything else. Each
+tap starts a new session. The RootHide build has not been run on a device.
 
 ## Build
 
@@ -47,18 +47,17 @@ pre-sign ripgrep.
 - `bin/` — `claude` / `claude-auth` wrappers that run `cli.js` on Node with JIT off
 - `lib/segmenter-shim.js` — `Intl.Segmenter` polyfill for iOS
 - `lib/entitlements.xml` — JIT + disable-library-validation entitlements for node/rg
-- `src/launcher.m` — narrow home-screen iGhostty handoff
-- `src/ighostty-shell.c` — signed fixed shell adapter invoked by iGhostty with `-il`
+- `src/launcher.m` — home-screen app: starts the iGhostVT session
 - `pkg/` — Debian control files, post-installation, and Mach-O platform patch
 
 ## Manual upgrade
 
 Don't run `claude install`: it downloads a native binary that iOS cannot execute.
 Install package upgrades instead so the launcher, Node runtime, ripgrep signature,
-and iGhostty integration remain compatible.
+and iGhostVT integration remain compatible.
 
 ## Credit
 
 The iOS packaging and Node runtime originate from CyPwn’s "Claude Code" tweak
 (`repo.cypwn.xyz`, by Bryan). This project repacks it for Claude Code 2.1.112,
-fixes ripgrep and colours, and adds the constrained iGhostty handoff.
+fixes ripgrep and colours, and adds the iGhostVT launcher.
