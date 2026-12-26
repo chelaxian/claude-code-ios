@@ -1,0 +1,133 @@
+#!/var/jb/bin/sh
+# claude - starts Claude Code on a rootless iOS jailbreak.
+# Unofficial; not affiliated with Anthropic.
+# Based on "Claude Code Installer (unofficial)" by Taha Kerem Eris (MIT, see LICENSE.adapter).
+#
+# Claude Code (the official macOS arm64 build, adapted for iOS) is installed in the
+# mobile user's home by claude-update. This script prepares the environment, starts a
+# background update check at most once a day, and execs the installed binary.
+
+# the home-screen launcher runs this file with zsh
+[ -z "${ZSH_VERSION:-}" ] || emulate sh
+
+MHOME="/var/jb/var/mobile"
+ROOT="$MHOME/.local/share/claude-code-ios"
+CACHE_DIR="$MHOME/.cache/claude-code-ios"
+CONF_DIR="$MHOME/.config/claude-code-ios"
+UPDATER="/var/jb/usr/bin/claude-update"
+
+PATH="/var/jb/usr/local/bin:/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"
+# Claude Code thinks it runs on macOS and saves your login with the macOS `security` command
+# (Keychain). iOS has none, and a missing command makes saving the login fail outright. This
+# directory holds a small `security` stand-in that answers like a keychain that cannot be
+# written, which makes Claude Code keep the login in ~/.claude/.credentials.json (see the
+# comments in that script). It is on PATH only for claude and what claude starts.
+KEYCHAIN_BIN="/var/jb/usr/libexec/claude-code-ios/bin"
+[ -x "$KEYCHAIN_BIN/security" ] && PATH="$KEYCHAIN_BIN:$PATH"
+export PATH
+
+CUR=""
+[ -f "$ROOT/current" ] && IFS= read -r CUR < "$ROOT/current"
+case "$CUR" in
+    ""|*[!0-9A-Za-z.+-]*) CUR="" ;;
+esac
+BIN="$ROOT/versions/$CUR/claude"
+if [ -z "$CUR" ] || [ ! -x "$BIN" ]; then
+    echo "claude: Claude Code is not installed yet." >&2
+    echo "Run: claude-update   (needs an internet connection)" >&2
+    exit 1
+fi
+
+# The built-in installer/updater would fetch a build that has not been adapted for iOS.
+# Updating is claude-update's job.
+case "${1:-}" in
+    update|upgrade|install)
+        echo "claude: '$1' is disabled in this iOS build." >&2
+        echo "Use: claude-update            (update to the newest version of your channel)" >&2
+        echo "     claude-update --latest   (switch to the latest channel)" >&2
+        echo "     claude-update --force    (repair / reinstall)" >&2
+        exit 1
+        ;;
+esac
+
+# --- background update check (at most once every 24 hours, never blocks) ---------------
+case "${1:-}" in
+    -v|--version|-h|--help) ;;
+    *)
+        if [ "${CLAUDE_IOS_NO_UPDATE:-0}" != 1 ] && [ -x "$UPDATER" ]; then
+            auto="on"
+            [ -f "$CONF_DIR/auto-update" ] && IFS= read -r auto < "$CONF_DIR/auto-update"
+            case "$auto" in off|0|no|false) auto="off" ;; *) auto="on" ;; esac
+            if [ "$auto" = "on" ]; then
+                last=0
+                [ -f "$CACHE_DIR/last-check" ] && IFS= read -r last < "$CACHE_DIR/last-check"
+                case "$last" in ""|*[!0-9]*) last=0 ;; esac
+                now="$(date +%s 2>/dev/null)"
+                case "$now" in ""|*[!0-9]*) now=0 ;; esac
+                if [ "$now" -gt 0 ] && [ $((now - last)) -ge 86400 ]; then
+                    # claude-update takes its own lock, logs to $CACHE_DIR/update.log
+                    # and refreshes the stamp as soon as it has talked to the server.
+                    mkdir -p "$CACHE_DIR" 2>/dev/null
+                    printf '%s\n' "$now" > "$CACHE_DIR/last-check" 2>/dev/null
+                    ( nohup "$UPDATER" --quiet >/dev/null 2>&1 </dev/null & ) >/dev/null 2>&1
+                fi
+            fi
+        fi
+        ;;
+esac
+
+# --- environment --------------------------------------------------------------------------
+case "${HOME:-}" in
+    ""|"/") HOME="$MHOME" ;;
+esac
+export HOME
+# API key saved by the claude-auth helper of the 2.1.112 package
+[ -f "$HOME/.claude/credentials" ] && . "$HOME/.claude/credentials"
+
+# Claude Code's doctor warns "Native installation exists but ~/.local/bin is not in your
+# PATH" whenever it runs from ~/.local/share/...; having the (possibly empty) directory on
+# PATH silences that. It goes last, so it never shadows anything.
+PATH="$PATH:$HOME/.local/bin"
+export PATH
+
+# Never self-update: the official updater would fetch a build that cannot run here.
+export DISABLE_AUTOUPDATER=1
+# The native-install checks (install method, ~/.local/bin on PATH ...) do not apply to this setup.
+export DISABLE_INSTALLATION_CHECKS=1
+# Use the system ripgrep (Procursus "ripgrep") for the search tools instead of re-launching the
+# 400 MB Claude Code binary as "rg" for every search.
+export USE_BUILTIN_RIPGREP=0
+
+[ -n "${TERM:-}" ] || TERM="xterm-256color"
+export TERM
+
+# A stock rootless setup does not always give mobile a usable TMPDIR.
+if [ -z "${TMPDIR:-}" ] || [ ! -d "${TMPDIR:-}" ] || [ ! -w "${TMPDIR:-}" ]; then
+    TMPDIR="$HOME/.cache/claude-code-ios/tmp"
+    mkdir -p "$TMPDIR" 2>/dev/null
+    export TMPDIR
+fi
+
+# Claude Code runs commands through bash or zsh.
+case "${SHELL:-}" in
+    */bash|*/zsh) [ -x "$SHELL" ] || unset SHELL ;;
+    *) unset SHELL ;;
+esac
+if [ -z "${SHELL:-}" ]; then
+    for s in /var/jb/usr/bin/zsh /var/jb/bin/zsh /var/jb/usr/bin/bash /var/jb/bin/bash; do
+        if [ -x "$s" ]; then
+            SHELL="$s"
+            break
+        fi
+    done
+    [ -z "${SHELL:-}" ] || export SHELL
+fi
+
+# --- safe mode -----------------------------------------------------------------------------
+# CLAUDE_IOS_SAFE=1 turns every JIT tier of the JavaScript engine off (interpreter only):
+# much slower, but it needs no executable memory tricks. Use it if Claude Code crashes.
+if [ "${CLAUDE_IOS_SAFE:-0}" = 1 ]; then
+    export BUN_JSC_useBaselineJIT=0 BUN_JSC_useDFGJIT=0 BUN_JSC_useFTLJIT=0 BUN_JSC_useRegExpJIT=0
+fi
+
+exec "$BIN" "$@"

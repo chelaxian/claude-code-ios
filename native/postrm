@@ -1,0 +1,7 @@
+#!/var/jb/bin/sh
+case "$1" in
+    remove|purge)
+        rm -rf /var/jb/var/mobile/.local/share/claude-code-ios
+        /var/jb/usr/bin/uicache -u /var/jb/Applications/ClaudeCode.app 2>/dev/null || true ;;
+esac
+exit 0

@@ -1,0 +1,16 @@
+#!/var/jb/bin/sh
+# Downloads Anthropic's build and adapts it. A failed download never leaves dpkg half-configured.
+[ "$1" = configure ] || exit 0
+PATH="/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH"; export PATH
+M=/var/jb/var/mobile
+mkdir -p $M/.claude && chown mobile:mobile $M/.claude
+grep -q "/var/jb/usr/local/bin" $M/.zshrc 2>/dev/null || printf '\n# Claude Code\nexport PATH="/var/jb/usr/local/bin:$PATH"\n' >> $M/.zshrc
+APP=/var/jb/Applications/ClaudeCode.app
+ldid -S$APP/entitlements.xml $APP/ClaudeCode
+chown -R root:wheel $APP
+chmod 755 $APP/ClaudeCode
+uicache -p $APP 2>/dev/null || true
+echo "Claude Code: downloading Anthropic's build (about 115 MB) and adapting it. This takes a few minutes."
+/var/jb/usr/bin/claude-update --from-postinst || echo "Claude Code: not finished. Connect to the internet and run: claude-update"
+echo "Run: claude   (or tap the home-screen icon; sign in with /login)"
+exit 0

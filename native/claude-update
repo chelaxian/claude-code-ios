@@ -1,0 +1,542 @@
+#!/var/jb/bin/sh
+# claude-update - installs and updates the Claude Code that `claude` runs.
+# Unofficial; not affiliated with Anthropic.
+# Based on "Claude Code Installer (unofficial)" by Taha Kerem Eris (MIT, see LICENSE.adapter).
+#
+# What it does:
+#   1. asks Anthropic's release server which version the channel points to
+#      (stable or latest) and fetches the manifest for darwin-arm64
+#   2. downloads the official macOS arm64 build (zstd variant if zstd is installed)
+#      and checks its SHA-256 against the manifest
+#   3. adapts it for iOS (retarget_macho.py --ios-shims), signs it with ldid
+#   4. smoke-tests it (--version, and -p without a login must reach the auth check)
+#   5. swaps it in atomically and removes the old copy
+# If anything fails the version that works now stays in place.
+
+SHARE="/var/jb/usr/share/claude-code-ios"
+MHOME="/var/jb/var/mobile"
+ROOT="$MHOME/.local/share/claude-code-ios"
+CONF_DIR="$MHOME/.config/claude-code-ios"
+CACHE_DIR="$MHOME/.cache/claude-code-ios"
+CHANNEL_FILE="$CONF_DIR/channel"
+AUTO_FILE="$CONF_DIR/auto-update"
+LOG="$CACHE_DIR/update.log"
+LOCK="$CACHE_DIR/update.lock"
+STAMP="$CACHE_DIR/last-check"
+BASE="${CLAUDE_IOS_BASE_URL:-https://downloads.claude.ai/claude-code-releases}"
+PROTO="=https"
+# CLAUDE_IOS_BASE_URL (a mirror or a test server) may be plain http; the SHA-256 in the manifest
+# is what protects the download either way, and the manifest itself only comes from that server.
+[ -n "${CLAUDE_IOS_BASE_URL:-}" ] && PROTO="=http,https"
+PLATFORM="darwin-arm64"
+SELF="/var/jb/usr/bin/claude-update"
+MARGIN_KB="${CLAUDE_IOS_MARGIN_KB:-131072}"    # 128 MiB left over after the update
+
+PATH="/var/jb/usr/local/bin:/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export PATH
+
+FORCE=0
+QUIET=0
+FROM_POSTINST=0
+STATUS_ONLY=0
+ROLLBACK=0
+KEEP_OLD=0
+RAW=0
+NEW_CHANNEL=""
+SET_AUTO=""
+STAGE=""
+DLDIR=""
+HAVE_LOCK=0
+
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+say() {
+    if [ "$QUIET" = 1 ]; then printf '%s %s\n' "$(ts)" "$*"; else printf '%s\n' "$*"; fi
+}
+warn() {
+    if [ "$QUIET" = 1 ]; then printf '%s ERROR: %s\n' "$(ts)" "$*"; else printf 'claude-update: %s\n' "$*" >&2; fi
+}
+die() {
+    warn "$*"
+    if [ "$FROM_POSTINST" = 1 ]; then
+        # never fail the dpkg run
+        if [ -z "$(installed_version 2>/dev/null)" ]; then
+            warn "Claude Code is NOT installed yet. Connect to the internet and run: claude-update"
+        fi
+        exit 0
+    fi
+    exit 1
+}
+
+cleanup() {
+    [ -n "$STAGE" ] && [ -d "$STAGE" ] && rm -rf "$STAGE"
+    if [ "$HAVE_LOCK" = 1 ]; then rm -rf "$LOCK"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+usage() {
+    cat <<EOF
+Usage: claude-update [options]
+
+Installs or updates Claude Code (official macOS arm64 build, adapted on this
+device for Dopamine, tested on iOS 17.0). Unofficial; not affiliated with Anthropic.
+
+  (no options)        install the configured version (default: the tested 2.1.358)
+  --stable            switch to the stable channel and update
+  --latest            switch to the latest channel and update
+  --channel X         X = stable | latest | an exact version such as 2.1.332
+  -f, --force         reinstall even if that version is already installed
+      --rollback      go back to the previous version (only if one was kept)
+      --keep-old      keep the previous version after this update (uses disk)
+      --raw           download the uncompressed build even if zstd is available
+  -s, --status        show what is installed and exit
+      --auto on|off   switch the once-a-day background update check
+  -q, --quiet         log to $LOG instead of the terminal
+  -h, --help          this text
+
+The channel is stored in $CHANNEL_FILE
+(first line: stable, latest or a version). CLAUDE_IOS_CHANNEL overrides it once.
+Updates run as the user "mobile"; running as root is fine, it switches itself.
+EOF
+}
+
+QARGS=""
+for a in "$@"; do
+    QARGS="$QARGS '$(printf '%s' "$a" | sed "s/'/'\\\\''/g")'"
+done
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -f|--force) FORCE=1 ;;
+        -q|--quiet) QUIET=1 ;;
+        -s|--status) STATUS_ONLY=1 ;;
+        --stable) NEW_CHANNEL="stable" ;;
+        --latest) NEW_CHANNEL="latest" ;;
+        --channel) shift; [ $# -gt 0 ] || { echo "claude-update: --channel needs a value" >&2; exit 2; }; NEW_CHANNEL="$1" ;;
+        --rollback) ROLLBACK=1 ;;
+        --keep-old) KEEP_OLD=1 ;;
+        --raw) RAW=1 ;;
+        --auto) shift; [ $# -gt 0 ] || { echo "claude-update: --auto needs on or off" >&2; exit 2; }; SET_AUTO="$1" ;;
+        --from-postinst) FROM_POSTINST=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "claude-update: unknown option: $1" >&2; usage >&2; exit 2 ;;
+    esac
+    shift
+done
+
+# --- run as mobile ----------------------------------------------------------------
+# Everything lives in mobile's home so that `claude` (run as mobile) can update itself.
+if [ "$(id -u)" = 0 ]; then
+    if ! id mobile >/dev/null 2>&1; then
+        die "user 'mobile' not found"
+    fi
+    if command -v su >/dev/null 2>&1; then
+        SHELL=/var/jb/bin/sh exec su -m mobile -c "HOME='$MHOME' exec '$SELF' $QARGS"
+    elif command -v sudo >/dev/null 2>&1; then
+        # shellcheck disable=SC2086
+        eval "exec sudo -H -u mobile env HOME='$MHOME' '$SELF' $QARGS"
+    fi
+    die "neither su nor sudo found; run claude-update as the user mobile"
+fi
+HOME="$MHOME"
+export HOME
+
+mkdir -p "$ROOT" "$CONF_DIR" "$CACHE_DIR" || die "cannot create $ROOT (are you the user mobile?)"
+
+if [ "$QUIET" = 1 ]; then
+    # keep the log small
+    if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 200000 ]; then
+        tail -n 200 "$LOG" > "$LOG.tmp" 2>/dev/null && mv -f "$LOG.tmp" "$LOG"
+    fi
+    exec >>"$LOG" 2>&1
+fi
+
+# --- small helpers -------------------------------------------------------------------
+read_first_line() { [ -f "$1" ] && { IFS= read -r l < "$1"; printf '%s' "$l"; }; }
+
+valid_version() {
+    case "$1" in
+        ""|*[!0-9A-Za-z.+-]*) return 1 ;;
+        [0-9]*.[0-9]*.[0-9]*) return 0 ;;
+    esac
+    return 1
+}
+
+valid_hex64() {
+    case "$1" in
+        *[!0-9a-f]*|"") return 1 ;;
+    esac
+    [ "${#1}" = 64 ]
+}
+
+installed_version() {
+    v="$(read_first_line "$ROOT/current")"
+    if valid_version "$v" && [ -x "$ROOT/versions/$v/claude" ]; then printf '%s' "$v"; fi
+}
+
+free_kb() {
+    df -Pk "$1" 2>/dev/null | tail -n 1 | {
+        read -r _ _ _ avail _
+        printf '%s' "$avail"
+    }
+}
+
+fmt_mb() { echo $(( ($1 + 1023) / 1024 )); }
+
+write_atomic() { # file value
+    printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
+}
+
+auto_state() {
+    a="$(read_first_line "$AUTO_FILE")"
+    case "$a" in off|0|no|false) echo off ;; *) echo on ;; esac
+}
+
+# --- options that do not need the network ------------------------------------------
+if [ -n "$SET_AUTO" ]; then
+    case "$SET_AUTO" in
+        on|off) write_atomic "$AUTO_FILE" "$SET_AUTO"; say "Daily background update check: $SET_AUTO" ;;
+        *) die "--auto needs on or off" ;;
+    esac
+    [ -z "$NEW_CHANNEL" ] && [ "$STATUS_ONLY" = 0 ] && [ "$ROLLBACK" = 0 ] && exit 0
+fi
+
+CHANNEL="$(read_first_line "$CHANNEL_FILE")"
+[ -n "${CLAUDE_IOS_CHANNEL:-}" ] && CHANNEL="$CLAUDE_IOS_CHANNEL"
+[ -n "$NEW_CHANNEL" ] && CHANNEL="$NEW_CHANNEL"
+# default: the one version this package was tested with
+[ -n "$CHANNEL" ] || CHANNEL="2.1.358"
+case "$CHANNEL" in
+    stable|latest) ;;
+    *) valid_version "$CHANNEL" || die "bad channel '$CHANNEL' (use stable, latest or a version like 2.1.332)" ;;
+esac
+
+if [ "$STATUS_ONLY" = 1 ]; then
+    cur="$(installed_version)"
+    echo "Claude Code for iOS (unofficial) - status"
+    echo "  channel:      $CHANNEL"
+    if [ -n "$cur" ]; then
+        echo "  installed:    $cur"
+        echo "  location:     $ROOT/versions/$cur/claude"
+    else
+        echo "  installed:    nothing (run: claude-update)"
+    fi
+    prev="$(read_first_line "$ROOT/previous")"
+    [ -n "$prev" ] && [ -d "$ROOT/versions/$prev" ] && echo "  previous:     $prev (claude-update --rollback)"
+    echo "  auto-update:  $(auto_state)"
+    if [ -f "$STAMP" ]; then
+        last="$(read_first_line "$STAMP")"
+        echo "  last attempt: $(date -d "@$last" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$last")"
+    fi
+    echo "  log:          $LOG"
+    exit 0
+fi
+
+# --- lock ---------------------------------------------------------------------------------
+acquire_lock() {
+    n=0
+    while ! mkdir "$LOCK" 2>/dev/null; do
+        pid="$(read_first_line "$LOCK/pid")"
+        if [ -z "$pid" ]; then
+            sleep 1
+            pid="$(read_first_line "$LOCK/pid")"
+        fi
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+            cmd="$(ps -p "$pid" -o command= 2>/dev/null)"
+            case "$cmd" in
+                ""|*claude-update*)
+                    if [ "$QUIET" = 1 ]; then
+                        say "another claude-update is running (pid $pid), skipping"
+                        exit 0
+                    fi
+                    die "another claude-update is running (pid $pid)"
+                    ;;
+            esac
+        fi
+        rm -rf "$LOCK"
+        n=$((n + 1))
+        [ "$n" -gt 3 ] && die "cannot take the update lock ($LOCK)"
+    done
+    HAVE_LOCK=1
+    echo "$$" > "$LOCK/pid"
+}
+acquire_lock
+
+# leftovers of an interrupted run
+for d in "$ROOT"/.stage.*; do
+    [ -d "$d" ] && rm -rf "$d"
+done
+
+# --- rollback -------------------------------------------------------------------------------
+if [ "$ROLLBACK" = 1 ]; then
+    cur="$(installed_version)"
+    prev="$(read_first_line "$ROOT/previous")"
+    if ! valid_version "$prev" || [ ! -x "$ROOT/versions/$prev/claude" ]; then
+        die "no previous version is kept (use --keep-old when updating to keep one)"
+    fi
+    write_atomic "$ROOT/current" "$prev"
+    if [ -n "$cur" ] && [ "$cur" != "$prev" ]; then
+        write_atomic "$ROOT/previous" "$cur"
+    else
+        rm -f "$ROOT/previous"
+    fi
+    say "Rolled back: $cur -> $prev (the version you left is kept; claude-update --rollback goes forward again)"
+    exit 0
+fi
+
+# --- which version? ------------------------------------------------------------------------
+# Some networks have a broken IPv6 route, where curl then hangs for 5 s and often gives up.
+# So try IPv4 first and fall back to whatever the system prefers (IPv6-only networks).
+cget() {
+    curl -4 "$@" && return 0
+    rc=$?
+    case "$rc" in
+        6|7|28|35|52|55|56) curl "$@" ;;
+        *) return "$rc" ;;
+    esac
+}
+
+fetch() { # url -> stdout
+    cget -fsS --proto "$PROTO" --tlsv1.2 --connect-timeout 20 --max-time 120 --retry 3 --retry-delay 2 "$1"
+}
+
+network_failed() {
+    # try again in half an hour instead of in 24 hours
+    write_atomic "$STAMP" "$(( $(date +%s) - 86400 + 1800 ))"
+    die "$1"
+}
+
+case "$CHANNEL" in
+    stable|latest)
+        TARGET="$(fetch "$BASE/$CHANNEL" 2>"$CACHE_DIR/err.$$")" || {
+            e="$(tail -n 1 "$CACHE_DIR/err.$$" 2>/dev/null)"
+            rm -f "$CACHE_DIR/err.$$"
+            network_failed "cannot reach $BASE/$CHANNEL: $e"
+        }
+        rm -f "$CACHE_DIR/err.$$"
+        TARGET="$(printf '%s' "$TARGET" | tr -d '\r\n ')"
+        ;;
+    *) TARGET="$CHANNEL" ;;
+esac
+valid_version "$TARGET" || network_failed "the release server did not return a version for '$CHANNEL' (got: $(printf '%.60s' "$TARGET"))"
+
+# An explicit channel switch (--stable, --latest, --channel) is remembered once the command succeeded.
+save_channel() {
+    if [ -n "$NEW_CHANNEL" ] && [ "$(read_first_line "$CHANNEL_FILE")" != "$NEW_CHANNEL" ]; then
+        write_atomic "$CHANNEL_FILE" "$NEW_CHANNEL"
+        say "Channel is now '$NEW_CHANNEL' (saved in $CHANNEL_FILE)"
+    fi
+}
+write_atomic "$STAMP" "$(date +%s)"
+
+CUR="$(installed_version)"
+if [ "$CUR" = "$TARGET" ] && [ "$FORCE" = 0 ]; then
+    save_channel
+    say "Claude Code $CUR is already up to date (channel: $CHANNEL)."
+    exit 0
+fi
+if [ "$FORCE" = 0 ] && [ -x "$ROOT/versions/$TARGET/claude" ]; then
+    # that version is still on disk (kept by --keep-old or --rollback): switch without downloading
+    if timeout 120 "$ROOT/versions/$TARGET/claude" --version </dev/null 2>&1 | grep -q "^$TARGET"; then
+        write_atomic "$ROOT/current" "$TARGET"
+        if [ -n "$CUR" ]; then write_atomic "$ROOT/previous" "$CUR"; else rm -f "$ROOT/previous"; fi
+        save_channel
+        say "Switched to Claude Code $TARGET (it was still on disk; $CUR is kept, claude-update --rollback goes back)."
+        exit 0
+    fi
+    warn "the copy of $TARGET on disk does not start; downloading it again"
+    FORCE=1
+fi
+if [ -n "$CUR" ]; then
+    say "Updating Claude Code $CUR -> $TARGET (channel: $CHANNEL)"
+else
+    say "Installing Claude Code $TARGET (channel: $CHANNEL)"
+fi
+
+# --- tools -----------------------------------------------------------------------------------
+for t in curl python3 ldid sha256sum timeout; do
+    command -v "$t" >/dev/null 2>&1 || die "'$t' is missing; install it (apt-get install $t) and run claude-update again"
+done
+[ -f "$SHARE/retarget_macho.py" ] && [ -f "$SHARE/prot.py" ] && [ -f "$SHARE/libclaude-ios-shim.dylib" ] && [ -f "$SHARE/entitlements.plist" ] \
+    || die "package files are missing in $SHARE; reinstall com.ratush.claude-code-ios"
+
+# --- manifests ---------------------------------------------------------------------------------
+STAGE="$ROOT/.stage.$$"
+mkdir -p "$STAGE" || die "cannot create $STAGE"
+chmod 700 "$STAGE"
+
+manifest_info() { # file -> "version binary checksum size" on one line
+    python3 -I -c '
+import json, sys
+m = json.load(open(sys.argv[1]))
+p = m["platforms"][sys.argv[2]]
+print(m["version"], p["binary"], p["checksum"], p["size"])' "$1" "$PLATFORM"
+}
+
+fetch "$BASE/$TARGET/manifest.json" > "$STAGE/manifest.json" 2>"$STAGE/err" \
+    || network_failed "cannot download the manifest for $TARGET: $(tail -n 1 "$STAGE/err")"
+set -- $(manifest_info "$STAGE/manifest.json" 2>/dev/null)
+[ $# = 4 ] || die "manifest for $TARGET has no $PLATFORM entry"
+M_VER="$1"; RAW_NAME="$2"; RAW_SHA="$3"; RAW_SIZE="$4"
+[ "$M_VER" = "$TARGET" ] || die "manifest says version $M_VER, expected $TARGET"
+valid_hex64 "$RAW_SHA" || die "manifest has a bad checksum"
+case "$RAW_SIZE" in ""|*[!0-9]*) die "manifest has a bad size" ;; esac
+
+USE_ZST=0
+if [ "$RAW" = 0 ] && command -v zstd >/dev/null 2>&1; then
+    if fetch "$BASE/$TARGET/manifest.zst.json" > "$STAGE/manifest.zst.json" 2>/dev/null; then
+        set -- $(manifest_info "$STAGE/manifest.zst.json" 2>/dev/null)
+        if [ $# = 4 ] && [ "$1" = "$TARGET" ] && valid_hex64 "$3"; then
+            ZST_NAME="$2"; ZST_SHA="$3"; ZST_SIZE="$4"
+            case "$ZST_SIZE" in ""|*[!0-9]*) ;; *) USE_ZST=1 ;; esac
+        fi
+    fi
+    [ "$USE_ZST" = 1 ] || say "no usable zstd manifest; downloading the uncompressed build instead"
+fi
+
+# --- disk space ----------------------------------------------------------------------------------
+# peak = the downloaded file + the unpacked build; the old version stays until the swap is done
+need_kb=$(( RAW_SIZE / 1024 + 1 + MARGIN_KB ))
+[ "$USE_ZST" = 1 ] && need_kb=$(( need_kb + ZST_SIZE / 1024 + 1 ))
+have_kb="$(free_kb "$ROOT")"
+case "$have_kb" in ""|*[!0-9]*) warn "cannot determine free disk space; continuing" ;; *)
+    if [ "$have_kb" -lt "$need_kb" ]; then
+        die "not enough free space: need about $(fmt_mb "$need_kb") MB, only $(fmt_mb "$have_kb") MB free on the data volume. Free some space and run claude-update again."
+    fi
+    ;;
+esac
+
+# --- download ------------------------------------------------------------------------------------
+if [ "$USE_ZST" = 1 ]; then
+    DL_URL="$BASE/$TARGET/$PLATFORM/$ZST_NAME"; DL_FILE="$STAGE/download.zst"; DL_SHA="$ZST_SHA"; DL_SIZE="$ZST_SIZE"
+else
+    DL_URL="$BASE/$TARGET/$PLATFORM/$RAW_NAME"; DL_FILE="$STAGE/download.bin"; DL_SHA="$RAW_SHA"; DL_SIZE="$RAW_SIZE"
+fi
+say "Downloading $(fmt_mb "$(( DL_SIZE / 1024 ))") MB from Anthropic ($PLATFORM)..."
+progress="-sS"
+[ "$QUIET" = 0 ] && [ -t 1 ] && progress="--progress-bar"
+# Some networks cut the connection after a few hundred KB. curl's own --retry starts over, so call it
+# again with -C - and go on while the file keeps growing.
+stalls=0; have=0
+while :; do
+    cget -fL $progress --proto "$PROTO" --tlsv1.2 --connect-timeout 20 --speed-limit 1000 --speed-time 30 \
+        -C - -o "$DL_FILE" "$DL_URL" 2>"$STAGE/err" && break
+    now_have=0; [ -f "$DL_FILE" ] && now_have="$(wc -c < "$DL_FILE" | tr -d ' ')"
+    if [ "$now_have" -gt "$have" ]; then stalls=0; else stalls=$((stalls + 1)); sleep 3; fi
+    have="$now_have"
+    [ "$have" -ge "$DL_SIZE" ] && break
+    [ "$stalls" -ge 10 ] && network_failed "download failed: $DL_URL ($(tail -n 1 "$STAGE/err"))"
+    say "connection dropped at $((have / 1048576)) MB, resuming..."
+done
+got_size="$(wc -c < "$DL_FILE" | tr -d ' ')"
+[ "$got_size" = "$DL_SIZE" ] || die "downloaded size $got_size does not match the manifest ($DL_SIZE)"
+got_sha="$(sha256sum "$DL_FILE" | cut -d' ' -f1)"
+[ "$got_sha" = "$DL_SHA" ] || die "SHA-256 mismatch for $DL_URL (got $got_sha, manifest says $DL_SHA); nothing was installed"
+say "Download verified (SHA-256 $DL_SHA)"
+
+BIN="$STAGE/claude"
+if [ "$USE_ZST" = 1 ]; then
+    say "Unpacking (zstd)..."
+    zstd -d -q --long=31 -f -o "$BIN" "$DL_FILE" || die "zstd could not unpack the download"
+    rm -f "$DL_FILE"
+    got_sha="$(sha256sum "$BIN" | cut -d' ' -f1)"
+    [ "$got_sha" = "$RAW_SHA" ] || die "unpacked build does not match the manifest checksum (got $got_sha, expected $RAW_SHA); nothing was installed"
+    say "Unpacked build verified (SHA-256 $RAW_SHA)"
+else
+    mv -f "$DL_FILE" "$BIN" || die "cannot move the download"
+fi
+chmod 755 "$BIN"
+
+# --- adapt for iOS and sign ----------------------------------------------------------------------
+say "Adapting for iOS..."
+python3 -I "$SHARE/retarget_macho.py" "$BIN" --ios-shims > "$STAGE/retarget.log" 2>&1 \
+    || { tail -n 5 "$STAGE/retarget.log"; die "retarget_macho.py failed (this Claude Code build may need a newer com.ratush.claude-code-ios)"; }
+python3 -I "$SHARE/prot.py" "$BIN" >> "$STAGE/retarget.log" 2>&1 \
+    || { tail -n 5 "$STAGE/retarget.log"; die "prot.py failed"; }
+# the shim must sit next to the binary (@executable_path); a fresh file, never an overwritten signed one
+cp "$SHARE/libclaude-ios-shim.dylib" "$STAGE/libclaude-ios-shim.dylib" || die "cannot copy the shim"
+chmod 755 "$STAGE/libclaude-ios-shim.dylib"
+say "Signing..."
+ldid -S"$SHARE/entitlements.plist" "$BIN" >"$STAGE/ldid.log" 2>&1 || { tail -n 5 "$STAGE/ldid.log"; die "ldid failed on the binary"; }
+ldid -S "$STAGE/libclaude-ios-shim.dylib" >"$STAGE/ldid.log" 2>&1 || { tail -n 5 "$STAGE/ldid.log"; die "ldid failed on the shim"; }
+
+# --- smoke test ----------------------------------------------------------------------------------
+# Runs in an empty home with a clean environment, so no login, key or setting of the user is involved.
+SAFE_ENV=""
+[ "${CLAUDE_IOS_SAFE:-0}" = 1 ] && SAFE_ENV="BUN_JSC_useBaselineJIT=0 BUN_JSC_useDFGJIT=0 BUN_JSC_useFTLJIT=0 BUN_JSC_useRegExpJIT=0"
+
+run_smoke() { # dir args...
+    d="$1"; shift
+    # shellcheck disable=SC2086
+    timeout 120 env -i HOME="$STAGE/home" TMPDIR="$STAGE/tmp" PATH="$PATH" TERM=dumb         CLAUDE_CONFIG_DIR="$STAGE/home/.claude" DISABLE_AUTOUPDATER=1 DISABLE_INSTALLATION_CHECKS=1         USE_BUILTIN_RIPGREP=0 $SAFE_ENV "$d/claude" "$@" </dev/null 2>&1
+}
+
+smoke() { # dir -> 0 ok / 1 failed
+    mkdir -p "$STAGE/home" "$STAGE/tmp"
+    out="$(run_smoke "$1" --version)"
+    rc=$?
+    case "$out" in
+        "$TARGET"*) ;;
+        *) warn "smoke test: '--version' gave exit $rc and: $(printf '%.200s' "$out")"; return 1 ;;
+    esac
+    out="$(run_smoke "$1" -p hi)"
+    rc=$?
+    case "$rc" in
+        0|1) ;;
+        *) warn "smoke test: 'claude -p' ended with exit $rc (124 = timeout, 128+ = crash): $(printf '%.200s' "$out")"; return 1 ;;
+    esac
+    case "$out" in
+        *[Ll]ogin*|*[Ll]ogged*|*"API key"*|*[Aa]uthenticat*) return 0 ;;
+    esac
+    warn "smoke test: 'claude -p' did not reach the login check: $(printf '%.200s' "$out")"
+    return 1
+}
+
+say "Testing the new build..."
+if ! smoke "$STAGE"; then
+    if [ -n "$CUR" ]; then
+        die "the new build ($TARGET) failed its self-test; keeping Claude Code $CUR. (CLAUDE_IOS_SAFE=1 claude-update --force retries with the JIT tiers off.)"
+    fi
+    die "the new build ($TARGET) failed its self-test and nothing is installed. (CLAUDE_IOS_SAFE=1 claude-update --force retries with the JIT tiers off.)"
+fi
+say "Self-test passed."
+
+# --- swap -----------------------------------------------------------------------------------
+mkdir -p "$ROOT/versions"
+DEST="$ROOT/versions/$TARGET"
+if [ -e "$DEST" ]; then
+    # --force over the same version: move the old directory away first (new inode for the new files)
+    mv "$DEST" "$ROOT/.stage.old.$$" || die "cannot replace $DEST"
+fi
+rm -rf "$STAGE/home" "$STAGE/tmp" "$STAGE/manifest.json" "$STAGE/manifest.zst.json" "$STAGE/err" "$STAGE/retarget.log" "$STAGE/ldid.log"
+chmod 755 "$STAGE"
+mv "$STAGE" "$DEST" || die "cannot move the new build into place"
+STAGE=""
+write_atomic "$ROOT/current" "$TARGET"
+
+# the swapped-in copy must still run
+if ! timeout 120 "$DEST/claude" --version </dev/null 2>&1 | grep -q "^$TARGET"; then
+    warn "the installed copy does not start after the swap; reverting"
+    [ -n "$CUR" ] && write_atomic "$ROOT/current" "$CUR" || rm -f "$ROOT/current"
+    rm -rf "$DEST"
+    [ -d "$ROOT/.stage.old.$$" ] && mv "$ROOT/.stage.old.$$" "$DEST"
+    die "update to $TARGET failed after the swap; reverted"
+fi
+rm -rf "$ROOT/.stage.old.$$"
+
+# remove old versions (disk is tight); with --keep-old the one we replaced stays for --rollback
+rm -f "$ROOT/previous"
+for d in "$ROOT"/versions/*; do
+    [ -d "$d" ] || continue
+    v="${d##*/}"
+    [ "$v" = "$TARGET" ] && continue
+    if [ "$KEEP_OLD" = 1 ] && [ "$v" = "$CUR" ]; then
+        write_atomic "$ROOT/previous" "$v"
+    else
+        rm -rf "$d"
+    fi
+done
+
+save_channel
+say "Claude Code $TARGET is installed. Run: claude"
+exit 0
