@@ -61,3 +61,11 @@ and iGhostVT integration remain compatible.
 The iOS packaging and Node runtime originate from CyPwn’s "Claude Code" tweak
 (`repo.cypwn.xyz`, by Bryan). This project repacks it for Claude Code 2.1.112,
 fixes ripgrep and colours, and adds the iGhostVT launcher.
+
+## Native build (iOS 17, Dopamine)
+
+`native/` holds the package for current Claude Code versions (2.1.358 and later package
+revisions). Tapping the icon installs Claude Code if it is missing, checks for an update once
+a day and then starts it. Signing in opens the default browser through a small `open`
+stand-in (`native/open.c`), and the browser returns the result to Claude Code by itself.
+`native/repack.sh` rebuilds the package from the previous one when no iOS SDK is at hand.

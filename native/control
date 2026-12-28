@@ -1,13 +1,13 @@
 Package: com.ratush.claude-code-ios
 Name: Claude Code iOS (native)
-Version: 2.1.358-1
+Version: 2.1.358-2
 Architecture: iphoneos-arm64
 Maintainer: ratu.sh
 Author: Anthropic (CLI, downloaded on the device); adapter by Taha Kerem Eris (MIT); iOS 17 loader fix and iGhostVT launcher by ratu.sh
 Section: Tweaks
-Depends: firmware (>= 17.0), zsh, python3, ldid, curl, ca-certificates, coreutils, zstd, ripgrep, wiki.qaq.ighostvt (>= 1.7.0)
+Depends: firmware (>= 17.0), zsh, python3, ldid, curl, ca-certificates, coreutils, zstd, ripgrep, uikittools, wiki.qaq.ighostvt (>= 1.7.0)
 Replaces: xyz.cypwn.claude-code, io.github.ba31k.claude-code-ios
 Conflicts: xyz.cypwn.claude-code, io.github.ba31k.claude-code-ios
 Provides: claude-code
 Homepage: https://github.com/chelaxian/claude-code-ios
-Description: Unofficial. Native Claude Code 2.1.358 on Dopamine, iOS 17 (tested on 17.0 only). Contains no Claude Code: it downloads Anthropic's build during installation, checks its SHA-256 and adapts it on the device. Tapping the home-screen icon opens it in iGhostVT.
+Description: Unofficial. Native Claude Code 2.1.358 on Dopamine, iOS 17 (tested on 17.0 only). Contains no Claude Code: it downloads Anthropic's build during installation, checks its SHA-256 and adapts it on the device. Tapping the home-screen icon opens it in iGhostVT, installs or updates it first if needed, and signing in opens the default browser.

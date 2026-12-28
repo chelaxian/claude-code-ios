@@ -4,11 +4,13 @@
 # Based on "Claude Code Installer (unofficial)" by Taha Kerem Eris (MIT, see LICENSE.adapter).
 #
 # Claude Code (the official macOS arm64 build, adapted for iOS) is installed in the
-# mobile user's home by claude-update. This script prepares the environment, starts a
-# background update check at most once a day, and execs the installed binary.
+# mobile user's home by claude-update. This script installs it if it is missing, checks for
+# updates at most once a day (first, when started from the home screen; otherwise in the
+# background), prepares the environment and execs the installed binary.
 
 # the home-screen launcher runs this file with zsh
-[ -z "${ZSH_VERSION:-}" ] || emulate sh
+FROM_ICON=0
+[ -z "${ZSH_VERSION:-}" ] || { emulate sh; FROM_ICON=1; }
 
 MHOME="/var/jb/var/mobile"
 ROOT="$MHOME/.local/share/claude-code-ios"
@@ -22,21 +24,35 @@ PATH="/var/jb/usr/local/bin:/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb
 # directory holds a small `security` stand-in that answers like a keychain that cannot be
 # written, which makes Claude Code keep the login in ~/.claude/.credentials.json (see the
 # comments in that script). It is on PATH only for claude and what claude starts.
+# `open` is there too: it shows the sign-in page in the default browser.
 KEYCHAIN_BIN="/var/jb/usr/libexec/claude-code-ios/bin"
 [ -x "$KEYCHAIN_BIN/security" ] && PATH="$KEYCHAIN_BIN:$PATH"
 export PATH
 
-CUR=""
-[ -f "$ROOT/current" ] && IFS= read -r CUR < "$ROOT/current"
-case "$CUR" in
-    ""|*[!0-9A-Za-z.+-]*) CUR="" ;;
-esac
-BIN="$ROOT/versions/$CUR/claude"
-if [ -z "$CUR" ] || [ ! -x "$BIN" ]; then
-    echo "claude: Claude Code is not installed yet." >&2
-    echo "Run: claude-update   (needs an internet connection)" >&2
-    exit 1
-fi
+find_claude() { # sets CUR and BIN; fails if nothing usable is installed
+    CUR=""
+    [ -f "$ROOT/current" ] && IFS= read -r CUR < "$ROOT/current"
+    case "$CUR" in
+        ""|*[!0-9A-Za-z.+-]*) CUR="" ;;
+    esac
+    BIN="$ROOT/versions/$CUR/claude"
+    [ -n "$CUR" ] && [ -x "$BIN" ]
+}
+
+# Installs it now if it is missing. In the session the home-screen icon opens, leaving here
+# would close the session and iGhostVT would show an empty shell instead, so wait and retry.
+until find_claude; do
+    if [ ! -t 0 ] || [ ! -t 1 ] || [ ! -x "$UPDATER" ]; then
+        echo "claude: Claude Code is not installed yet." >&2
+        echo "Run: claude-update   (needs an internet connection)" >&2
+        exit 1
+    fi
+    echo "Claude Code is not installed yet; installing it now. It starts by itself afterwards."
+    "$UPDATER" && find_claude && break
+    echo
+    printf 'Installation did not finish. Check the internet connection and press Enter to try again (Ctrl-C quits). '
+    IFS= read -r answer || exit 1
+done
 
 # The built-in installer/updater would fetch a build that has not been adapted for iOS.
 # Updating is claude-update's job.
@@ -50,7 +66,9 @@ case "${1:-}" in
         ;;
 esac
 
-# --- background update check (at most once every 24 hours, never blocks) ---------------
+# --- update check (at most once every 24 hours) ------------------------------------------
+# From the home screen it runs first, in view, and Claude Code starts when it is done (or
+# failed: the installed version stays). From a shell it runs in the background.
 case "${1:-}" in
     -v|--version|-h|--help) ;;
     *)
@@ -69,7 +87,15 @@ case "${1:-}" in
                     # and refreshes the stamp as soon as it has talked to the server.
                     mkdir -p "$CACHE_DIR" 2>/dev/null
                     printf '%s\n' "$now" > "$CACHE_DIR/last-check" 2>/dev/null
-                    ( nohup "$UPDATER" --quiet >/dev/null 2>&1 </dev/null & ) >/dev/null 2>&1
+                    if [ "$FROM_ICON" = 1 ] && [ -t 1 ]; then
+                        echo "Checking for Claude Code updates (Ctrl-C skips)..."
+                        trap : INT
+                        "$UPDATER" || echo "Update skipped; starting Claude Code $CUR."
+                        trap - INT
+                        find_claude || { echo "claude: the installation is damaged; run claude-update --force" >&2; exit 1; }
+                    else
+                        ( nohup "$UPDATER" --quiet >/dev/null 2>&1 </dev/null & ) >/dev/null 2>&1
+                    fi
                 fi
             fi
         fi

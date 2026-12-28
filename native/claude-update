@@ -249,7 +249,11 @@ acquire_lock() {
                         say "another claude-update is running (pid $pid), skipping"
                         exit 0
                     fi
-                    die "another claude-update is running (pid $pid)"
+                    [ -t 1 ] || die "another claude-update is running (pid $pid)"
+                    # e.g. the package installation is still downloading
+                    say "Another claude-update is already running (pid $pid); waiting for it..."
+                    while kill -0 "$pid" 2>/dev/null; do sleep 2; done
+                    continue
                     ;;
             esac
         fi

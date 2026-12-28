@@ -11,6 +11,8 @@ chown -R root:wheel $APP
 chmod 755 $APP/ClaudeCode
 uicache -p $APP 2>/dev/null || true
 echo "Claude Code: downloading Anthropic's build (about 115 MB) and adapting it. This takes a few minutes."
-/var/jb/usr/bin/claude-update --from-postinst || echo "Claude Code: not finished. Connect to the internet and run: claude-update"
-echo "Run: claude   (or tap the home-screen icon; sign in with /login)"
+# makes the first start look for an update, in case the download below does not finish
+rm -f $M/.cache/claude-code-ios/last-check
+/var/jb/usr/bin/claude-update --from-postinst || echo "Claude Code: not finished. Tap the home-screen icon to continue."
+echo "Run: claude   (or tap the home-screen icon; the sign-in page opens in your browser)"
 exit 0
